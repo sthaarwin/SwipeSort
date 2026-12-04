@@ -2,7 +2,13 @@ package com.sthaarwin.swipesort
 
 import android.text.format.DateFormat
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -16,7 +22,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -49,18 +54,20 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -69,6 +76,9 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 
 private val Teal = Color(0xFF0D766E)
 private val TealLight = Color(0xFFB7E4DE)
@@ -187,6 +197,14 @@ private fun PhotosScreen(
     onUndo: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var decisionFeedback by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(decisionFeedback) {
+        if (decisionFeedback != null) {
+            delay(1400)
+            decisionFeedback = null
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -206,6 +224,7 @@ private fun PhotosScreen(
             )
             else -> {
                 val photo = requireNotNull(state.currentPhoto)
+                var requestedDecision by remember(photo.id) { mutableStateOf<PhotoDecision?>(null) }
                 val reviewedCount = state.decisions.size
                 Text(
                     text = "${reviewedCount + 1} of ${state.photos.size}",
@@ -213,10 +232,36 @@ private fun PhotosScreen(
                     color = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.padding(top = 8.dp, bottom = 12.dp),
                 )
+                AnimatedVisibility(
+                    visible = decisionFeedback != null,
+                    enter = fadeIn(tween(durationMillis = 120)),
+                    exit = fadeOut(tween(durationMillis = 160)),
+                ) {
+                    Text(
+                        text = decisionFeedback.orEmpty(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                }
                 PhotoCard(
                     photo = photo,
-                    onKeep = onKeep,
-                    onTrash = onTrash,
+                    requestedDecision = requestedDecision,
+                    onDecisionRequested = { decision ->
+                        if (requestedDecision == null) requestedDecision = decision
+                    },
+                    onDecisionAnimationFinished = { decision ->
+                        when (decision) {
+                            PhotoDecision.KEEP -> {
+                                onKeep()
+                                decisionFeedback = "Kept"
+                            }
+                            PhotoDecision.TRASH -> {
+                                onTrash()
+                                decisionFeedback = "Added to Trash review"
+                            }
+                        }
+                    },
                     modifier = Modifier.weight(1f),
                 )
                 PhotoMetadata(photo, modifier = Modifier.padding(top = 12.dp))
@@ -227,7 +272,8 @@ private fun PhotosScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Button(
-                        onClick = onTrash,
+                        onClick = { requestedDecision = PhotoDecision.TRASH },
+                        enabled = requestedDecision == null,
                         modifier = Modifier
                             .weight(1f)
                             .height(56.dp),
@@ -242,7 +288,8 @@ private fun PhotosScreen(
                         Text("Trash")
                     }
                     Button(
-                        onClick = onKeep,
+                        onClick = { requestedDecision = PhotoDecision.KEEP },
+                        enabled = requestedDecision == null,
                         modifier = Modifier
                             .weight(1f)
                             .height(56.dp),
@@ -260,7 +307,10 @@ private fun PhotosScreen(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TextButton(onClick = onUndo, enabled = state.lastAction != null) {
+                    TextButton(
+                        onClick = onUndo,
+                        enabled = state.lastAction != null && requestedDecision == null,
+                    ) {
                         Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Undo")
@@ -279,29 +329,96 @@ private fun PhotosScreen(
 @Composable
 private fun PhotoCard(
     photo: PhotoItem,
-    onKeep: () -> Unit,
-    onTrash: () -> Unit,
+    requestedDecision: PhotoDecision?,
+    onDecisionRequested: (PhotoDecision) -> Unit,
+    onDecisionAnimationFinished: (PhotoDecision) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var dragAmount by remember(photo.id) { mutableFloatStateOf(0f) }
-    val offset by animateFloatAsState(targetValue = dragAmount.coerceIn(-16f, 16f), label = "cardFeedback")
+    val offsetX = remember(photo.id) { Animatable(0f) }
+    val scaleAnim = remember(photo.id) { Animatable(0.94f) }
+    val alphaAnim = remember(photo.id) { Animatable(0f) }
+    val enterOffsetY = remember(photo.id) { Animatable(18f) }
+    var cardWidthPx by remember(photo.id) { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(photo.id) {
+        coroutineScope {
+            launch { scaleAnim.animateTo(1f, spring(dampingRatio = 0.62f, stiffness = 420f)) }
+            launch { alphaAnim.animateTo(1f, tween(durationMillis = 180)) }
+            launch { enterOffsetY.animateTo(0f, spring(dampingRatio = 0.72f, stiffness = 380f)) }
+        }
+    }
+
+    LaunchedEffect(photo.id, requestedDecision) {
+        val decision = requestedDecision ?: return@LaunchedEffect
+        val direction = if (decision == PhotoDecision.KEEP) 1f else -1f
+        val exitDistance = cardWidthPx * 1.25f * direction
+        coroutineScope {
+            launch { offsetX.animateTo(exitDistance, tween(durationMillis = 190)) }
+            launch { scaleAnim.animateTo(0.94f, tween(durationMillis = 190)) }
+            launch { alphaAnim.animateTo(0f, tween(durationMillis = 160)) }
+        }
+        onDecisionAnimationFinished(decision)
+    }
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .padding(bottom = 4.dp)
-            .offset { IntOffset(offset.toInt(), 0) }
-            .pointerInput(photo.id) {
-                detectHorizontalDragGestures(
-                    onHorizontalDrag = { _, amount -> dragAmount += amount },
-                    onDragEnd = {
-                        when {
-                            dragAmount < -120f -> onTrash()
-                            dragAmount > 120f -> onKeep()
-                        }
-                        dragAmount = 0f
-                    },
-                    onDragCancel = { dragAmount = 0f },
-                )
+            .onSizeChanged { cardWidthPx = it.width.toFloat() }
+            .graphicsLayer {
+                translationX = offsetX.value
+                translationY = enterOffsetY.value
+                scaleX = scaleAnim.value
+                scaleY = scaleAnim.value
+                alpha = alphaAnim.value
+                rotationZ = if (size.width > 0f) {
+                    (offsetX.value / size.width * 12f).coerceIn(-12f, 12f)
+                } else {
+                    0f
+                }
+            }
+            .pointerInput(photo.id, requestedDecision, cardWidthPx) {
+                if (requestedDecision == null) {
+                    coroutineScope {
+                        val gestureScope = this
+                        var dragDistance = 0f
+                        detectHorizontalDragGestures(
+                            onHorizontalDrag = { change, amount ->
+                                change.consume()
+                                dragDistance = (dragDistance + amount).coerceIn(-cardWidthPx, cardWidthPx)
+                                gestureScope.launch { offsetX.snapTo(dragDistance) }
+                            },
+                            onDragEnd = {
+                                val threshold = cardWidthPx * 0.25f
+                                val decision = when {
+                                    dragDistance > threshold -> PhotoDecision.KEEP
+                                    dragDistance < -threshold -> PhotoDecision.TRASH
+                                    else -> null
+                                }
+                                if (decision != null) {
+                                    onDecisionRequested(decision)
+                                } else {
+                                    gestureScope.launch {
+                                        offsetX.animateTo(
+                                            0f,
+                                            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f),
+                                        )
+                                    }
+                                }
+                                dragDistance = 0f
+                            },
+                            onDragCancel = {
+                                gestureScope.launch {
+                                    offsetX.animateTo(
+                                        0f,
+                                        spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 520f),
+                                    )
+                                }
+                                dragDistance = 0f
+                            },
+                        )
+                    }
+                }
             }
             .semantics { contentDescription = "Photo. Swipe left to mark for Trash or right to keep." },
         shape = RoundedCornerShape(24.dp),
@@ -341,6 +458,34 @@ private fun PhotoCard(
                         Spacer(Modifier.width(6.dp))
                         Text("Favorite", style = MaterialTheme.typography.labelMedium)
                     }
+                }
+            }
+            val swipeStrength = if (cardWidthPx > 0f) {
+                (kotlin.math.abs(offsetX.value) / cardWidthPx * 1.5f).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            val swipeLabel = when {
+                offsetX.value > 0f -> "KEEP"
+                offsetX.value < 0f -> "TRASH"
+                else -> null
+            }
+            if (swipeLabel != null && swipeStrength > 0f) {
+                Surface(
+                    modifier = Modifier
+                        .align(if (offsetX.value > 0f) Alignment.TopStart else Alignment.TopEnd)
+                        .padding(20.dp)
+                        .graphicsLayer { alpha = swipeStrength },
+                    color = if (offsetX.value > 0f) Teal else MaterialTheme.colorScheme.error,
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text(
+                        swipeLabel,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.titleMedium,
+                    )
                 }
             }
         }
